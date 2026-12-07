@@ -1,10 +1,10 @@
 (() => {
   "use strict";
 
-  const pictureTypes = new Map();
   const attempted = new Set();
   const pending = new Set();
-  const selectors = [
+  const profilePictureSelector = "[data-polytrack-profile-picture]";
+  const flagSelector = [
     "img.flag",
     "img.country-flag",
     "img[class*='flag' i]",
@@ -36,55 +36,50 @@
     return image;
   }
 
-  function findFlag(row) {
-    const image = row.querySelector(selectors);
-    if (image) return image;
-
-    // Some bundle revisions render the flag as a CSS background instead of an
-    // <img>. Restrict replacement to flag/country-named classes or URLs.
-    for (const element of row.querySelectorAll("[class], [style]")) {
-      const marker = `${element.className || ""} ${element.getAttribute("style") || ""} ${element.style?.backgroundImage || ""}`;
-      if (/flag|country/i.test(marker)) return element;
-    }
-    return null;
-  }
-
-  function renderPicture(row, userId, source) {
-    if (row.querySelector(`[data-polytrack-profile-picture="${userId}"]`)) return;
-    const label = row.textContent?.trim().slice(0, 80) || "Player";
-    const avatar = makeAvatar(userId, source, label);
-    const flag = findFlag(row);
-
+  function replaceFlag(row, userId, source, alt) {
+    const flag = row.querySelector(flagSelector);
     if (flag?.tagName === "IMG") {
-      const originalSource = flag.getAttribute("src");
-      flag.dataset.polytrackOriginalFlag = originalSource || "";
       flag.src = source;
-      flag.alt = avatar.alt;
-      flag.title = avatar.title;
+      flag.alt = alt;
+      flag.title = alt;
       flag.dataset.polytrackProfilePicture = userId;
       Object.assign(flag.style, {
         width: "1.5em",
         height: "1.5em",
+        minWidth: "1.5em",
         borderRadius: "50%",
         objectFit: "cover",
       });
-      return;
+      return true;
     }
 
     if (flag?.style) {
       flag.dataset.polytrackProfilePicture = userId;
-      flag.dataset.polytrackOriginalFlagBackground = flag.style.backgroundImage || "";
       flag.style.backgroundImage = `url("${source}")`;
       flag.style.backgroundSize = "cover";
       flag.style.backgroundPosition = "center";
       flag.style.borderRadius = "50%";
-      return;
+      return true;
     }
 
-    // Fallback for game bundle versions whose flag markup is not recognizable:
-    // show the avatar at the start of the leaderboard row rather than silently
-    // omitting it.
-    row.insertBefore(avatar, row.firstChild);
+    // PolyTrack's bundled leaderboard has changed its flag markup between
+    // releases. If its flag cannot be identified, show the avatar in the row
+    // rather than silently leaving the successful upload invisible.
+    if (!row.querySelector(`${profilePictureSelector}[data-polytrack-profile-picture="${userId}"]`)) {
+      row.insertBefore(makeAvatar(userId, source, alt.replace(/ profile picture$/, "")), row.firstChild);
+    }
+    return false;
+  }
+
+  function renderPicture(row, userId, source) {
+    const existing = row.querySelector(`${profilePictureSelector}[data-polytrack-profile-picture="${userId}"]`);
+    if (existing) {
+      if (existing.tagName === "IMG") existing.src = source;
+      else existing.style.backgroundImage = `url("${source}")`;
+      return;
+    }
+    const label = row.textContent?.trim().slice(0, 80) || "Player";
+    replaceFlag(row, userId, source, `${label} profile picture`);
   }
 
   function showOnRow(row) {
@@ -96,7 +91,6 @@
     const source = `/api/v6/profilePicture?userId=${encodeURIComponent(userId)}`;
     const probe = new Image();
     probe.onload = () => {
-      pictureTypes.set(userId, source);
       document.querySelectorAll(`[data-polytrack-user-id="${userId}"]`).forEach((currentRow) => {
         renderPicture(currentRow, userId, source);
       });
@@ -112,40 +106,49 @@
     root.querySelectorAll("button.main[data-polytrack-user-id]").forEach(showOnRow);
   }
 
+  function refreshUserPicture(userId) {
+    userId = String(userId || "").toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(userId)) return;
+    attempted.delete(userId);
+    pending.delete(userId);
+    const source = `/api/v6/profilePicture?userId=${encodeURIComponent(userId)}&refresh=${Date.now()}`;
+    document.querySelectorAll(`[data-polytrack-user-id="${userId}"]`).forEach((row) => {
+      const existing = row.querySelector(`${profilePictureSelector}[data-polytrack-profile-picture="${userId}"]`);
+      existing?.remove();
+      renderPicture(row, userId, source);
+    });
+  }
+
   function start() {
     scan(document.body);
-    const observer = new MutationObserver((records) => {
+    new MutationObserver((records) => {
       for (const record of records) {
-        if (record.type === "attributes") {
-          scan(record.target);
-          continue;
-        }
-        for (const node of record.addedNodes) scan(node);
+        if (record.type === "attributes") scan(record.target);
+        else for (const node of record.addedNodes) scan(node);
       }
-    });
-    observer.observe(document.body, {
+    }).observe(document.body, {
       childList: true,
       subtree: true,
       attributes: true,
       attributeFilter: ["data-polytrack-user-id"],
     });
 
-    // Site UI code tags leaderboard rows after fetching their entries. This
-    // also lets a newly uploaded picture replace the current profile's flag
-    // without waiting for a full page reload.
     window.addEventListener("polytrack:profile-picture-updated", (event) => {
-      const userId = String(event.detail?.userId || "").toLowerCase();
-      if (!/^[0-9a-f]{64}$/.test(userId)) return;
-      attempted.delete(userId);
-      pending.delete(userId);
-      const source = `/api/v6/profilePicture?userId=${encodeURIComponent(userId)}&refresh=${Date.now()}`;
-      pictureTypes.set(userId, source);
-      document.querySelectorAll(`[data-polytrack-user-id="${userId}"]`).forEach((row) => {
-        const existing = row.querySelector(`[data-polytrack-profile-picture="${userId}"]`);
-        existing?.remove();
-        renderPicture(row, userId, source);
-      });
+      refreshUserPicture(event.detail?.userId);
     });
+
+    // Observe successful uploads from the garage so the current leaderboard
+    // can refresh its avatar immediately without a reload.
+    const nativeFetch = window.fetch.bind(window);
+    window.fetch = async (input, init) => {
+      const response = await nativeFetch(input, init);
+      const url = typeof input === "string" ? input : input?.url || "";
+      const method = init?.method?.toUpperCase() || "GET";
+      if (method === "POST" && url.includes("/api/v6/profilePicture") && response.ok) {
+        response.clone().json().then(({ userId }) => refreshUserPicture(userId)).catch(() => {});
+      }
+      return response;
+    };
   }
 
   if (document.body) start();
