@@ -3,119 +3,110 @@
 
   const attempted = new Set();
   const pending = new Set();
-  const profilePictureSelector = "[data-polytrack-profile-picture]";
+  const selector = [
+    "button.main[data-polytrack-user-id]",
+    ".profile-selection-ui .slot > button.main",
+  ].join(",");
   const flagSelector = [
+    ".country-flag",
     "img.flag",
     "img.country-flag",
     "img[class*='flag' i]",
     "img[alt*='flag' i]",
     "img[src*='flag' i]",
     "img[src*='country' i]",
-    ".flag img",
-    ".country-flag img",
   ].join(",");
 
-  function makeAvatar(userId, source, label) {
-    const image = document.createElement("img");
-    image.className = "polytrack-profile-picture";
-    image.src = source;
-    image.alt = label ? `${label} profile picture` : "Player profile picture";
-    image.title = image.alt;
-    image.loading = "lazy";
-    image.decoding = "async";
-    image.dataset.polytrackProfilePicture = userId;
-    Object.assign(image.style, {
-      width: "1.5em",
-      height: "1.5em",
-      minWidth: "1.5em",
-      borderRadius: "50%",
-      objectFit: "cover",
-      verticalAlign: "middle",
-      flex: "0 0 1.5em",
-    });
-    return image;
+  function profileIdFromRow(row) {
+    const dataId = row.getAttribute("data-polytrack-user-id");
+    if (dataId && /^[a-f0-9]{64}$/i.test(dataId)) return dataId.toLowerCase();
+
+    // The native Garage profile picker displays this profile's token hash in
+    // its user-token-hash field. This is the same SHA-256 ID used by the API.
+    const displayedId = row.querySelector(".user-token-hash")?.textContent || "";
+    return /\b([a-f0-9]{64})\b/i.exec(displayedId)?.[1]?.toLowerCase() || null;
   }
 
-  function replaceFlag(row, userId, source, alt) {
-    const flag = row.querySelector(flagSelector);
+  function pictureUrl(userId, refresh = false) {
+    const url = `/api/v6/profilePicture?userId=${encodeURIComponent(userId)}`;
+    return refresh ? `${url}&refresh=${Date.now()}` : url;
+  }
+
+  function applyPicture(row, userId, source) {
+    const alt = `${row.textContent?.trim().slice(0, 80) || "Player"} profile picture`;
+    let flag = row.querySelector(flagSelector);
+
     if (flag?.tagName === "IMG") {
       flag.src = source;
       flag.alt = alt;
       flag.title = alt;
       flag.dataset.polytrackProfilePicture = userId;
+      // Keep the native country-flag sizing/layout; use a flag-like 4:3 crop.
       Object.assign(flag.style, {
-        width: "1.5em",
-        height: "1.5em",
-        minWidth: "1.5em",
-        borderRadius: "50%",
         objectFit: "cover",
+        aspectRatio: "4 / 3",
       });
-      return true;
+      return;
     }
 
     if (flag?.style) {
-      flag.dataset.polytrackProfilePicture = userId;
       flag.style.backgroundImage = `url("${source}")`;
       flag.style.backgroundSize = "cover";
       flag.style.backgroundPosition = "center";
-      flag.style.borderRadius = "50%";
-      return true;
-    }
-
-    // PolyTrack's bundled leaderboard has changed its flag markup between
-    // releases. If its flag cannot be identified, show the avatar in the row
-    // rather than silently leaving the successful upload invisible.
-    if (!row.querySelector(`${profilePictureSelector}[data-polytrack-profile-picture="${userId}"]`)) {
-      row.insertBefore(makeAvatar(userId, source, alt.replace(/ profile picture$/, "")), row.firstChild);
-    }
-    return false;
-  }
-
-  function renderPicture(row, userId, source) {
-    const existing = row.querySelector(`${profilePictureSelector}[data-polytrack-profile-picture="${userId}"]`);
-    if (existing) {
-      if (existing.tagName === "IMG") existing.src = source;
-      else existing.style.backgroundImage = `url("${source}")`;
+      flag.dataset.polytrackProfilePicture = userId;
       return;
     }
-    const label = row.textContent?.trim().slice(0, 80) || "Player";
-    replaceFlag(row, userId, source, `${label} profile picture`);
+
+    // If a game revision doesn't expose a recognizable flag element, add an
+    // image in the existing player button rather than silently skipping it.
+    flag = document.createElement("img");
+    flag.className = "country-flag polytrack-profile-picture";
+    flag.src = source;
+    flag.alt = alt;
+    flag.title = alt;
+    flag.draggable = false;
+    flag.dataset.polytrackProfilePicture = userId;
+    Object.assign(flag.style, { objectFit: "cover", aspectRatio: "4 / 3" });
+    const nameContainer = row.querySelector(".name-container");
+    if (nameContainer) row.insertBefore(flag, nameContainer);
+    else row.insertBefore(flag, row.firstChild);
   }
 
-  function showOnRow(row) {
-    const userId = row.getAttribute("data-polytrack-user-id")?.toLowerCase();
-    if (!userId || !/^[0-9a-f]{64}$/.test(userId) || attempted.has(userId) || pending.has(userId)) return;
+  function loadPicture(row, { refresh = false } = {}) {
+    const userId = profileIdFromRow(row);
+    if (!userId || attempted.has(userId) || pending.has(userId)) return;
     attempted.add(userId);
     pending.add(userId);
 
-    const source = `/api/v6/profilePicture?userId=${encodeURIComponent(userId)}`;
     const probe = new Image();
     probe.onload = () => {
-      document.querySelectorAll(`[data-polytrack-user-id="${userId}"]`).forEach((currentRow) => {
-        renderPicture(currentRow, userId, source);
+      // Apply to every duplicate representation on screen (e.g. Garage and
+      // leaderboard) once the API confirms this player has an uploaded image.
+      document.querySelectorAll(selector).forEach((candidate) => {
+        if (profileIdFromRow(candidate) === userId) {
+          applyPicture(candidate, userId, pictureUrl(userId, refresh));
+        }
       });
       pending.delete(userId);
     };
     probe.onerror = () => pending.delete(userId);
-    probe.src = source;
+    probe.src = pictureUrl(userId, refresh);
   }
 
   function scan(root) {
     if (!(root instanceof Element)) return;
-    if (root.matches("button.main[data-polytrack-user-id]")) showOnRow(root);
-    root.querySelectorAll("button.main[data-polytrack-user-id]").forEach(showOnRow);
+    if (root.matches(selector)) loadPicture(root);
+    root.querySelectorAll(selector).forEach((row) => loadPicture(row));
   }
 
-  function refreshUserPicture(userId) {
+  function refreshProfilePicture(userId) {
     userId = String(userId || "").toLowerCase();
-    if (!/^[0-9a-f]{64}$/.test(userId)) return;
+    if (!/^[a-f0-9]{64}$/.test(userId)) return;
     attempted.delete(userId);
     pending.delete(userId);
-    const source = `/api/v6/profilePicture?userId=${encodeURIComponent(userId)}&refresh=${Date.now()}`;
-    document.querySelectorAll(`[data-polytrack-user-id="${userId}"]`).forEach((row) => {
-      const existing = row.querySelector(`${profilePictureSelector}[data-polytrack-profile-picture="${userId}"]`);
-      existing?.remove();
-      renderPicture(row, userId, source);
+    const source = pictureUrl(userId, true);
+    document.querySelectorAll(selector).forEach((row) => {
+      if (profileIdFromRow(row) === userId) applyPicture(row, userId, source);
     });
   }
 
@@ -134,18 +125,18 @@
     });
 
     window.addEventListener("polytrack:profile-picture-updated", (event) => {
-      refreshUserPicture(event.detail?.userId);
+      refreshProfilePicture(event.detail?.userId);
     });
 
-    // Observe successful uploads from the garage so the current leaderboard
-    // can refresh its avatar immediately without a reload.
+    // The upload action uses fetch; listen for its successful response so the
+    // active Garage/leaderboard view updates immediately without a reload.
     const nativeFetch = window.fetch.bind(window);
     window.fetch = async (input, init) => {
       const response = await nativeFetch(input, init);
       const url = typeof input === "string" ? input : input?.url || "";
       const method = init?.method?.toUpperCase() || "GET";
       if (method === "POST" && url.includes("/api/v6/profilePicture") && response.ok) {
-        response.clone().json().then(({ userId }) => refreshUserPicture(userId)).catch(() => {});
+        response.clone().json().then(({ userId }) => refreshProfilePicture(userId)).catch(() => {});
       }
       return response;
     };
