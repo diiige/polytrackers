@@ -6,7 +6,8 @@
     {
       "binding": "DB",
       "database_name": "polytrack-db",
-      "database_id": "002b88c3-6ff1-4e2f-b7ed-abcd6df585f2"
+      "database_id": "002b88c3-6ff1-4e2f-b7ed-abcd6df585f2",
+      "migrations_dir": "./migrations"
     }
   ]
 }
