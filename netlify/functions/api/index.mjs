@@ -441,6 +441,63 @@ function handleTrackOfTheWeek(url) {
   return json(trackOfTheWeek());
 }
 
+// Profile pictures are stored as the original bytes so GIF animation and full resolution are kept.
+const MAX_PROFILE_PICTURE_BYTES = 2_000_000;
+
+function sniffPictureType(bytes) {
+  const at = (i, ...values) => values.every((v, j) => bytes[i + j] === v);
+  if (at(0, 0x89, 0x50, 0x4e, 0x47)) return "image/png";
+  if (at(0, 0xff, 0xd8, 0xff)) return "image/jpeg";
+  if (at(0, 0x47, 0x49, 0x46, 0x38)) return "image/gif";
+  if (at(0, 0x52, 0x49, 0x46, 0x46) && at(8, 0x57, 0x45, 0x42, 0x50)) return "image/webp";
+  return null;
+}
+
+async function handlePostProfilePicture(request) {
+  const form = await request.formData();
+  const userToken = typeof form.get("userToken") === "string" ? form.get("userToken") : "";
+  const file = form.get("picture");
+  if (userToken.length < 1 || userToken.length > MAX_TOKEN_LENGTH ||
+      !file || typeof file.arrayBuffer !== "function") {
+    return badRequest("Invalid profile picture");
+  }
+  if (file.size < 1 || file.size > MAX_PROFILE_PICTURE_BYTES) {
+    return badRequest("Profile picture must be 2 MB or smaller");
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const contentType = sniffPictureType(bytes);
+  if (!contentType) return badRequest("Profile picture must be PNG, JPEG, GIF or WebP");
+
+  const userId = hashToken(userToken);
+  await db.pool.query(
+    `INSERT INTO profile_pictures (user_id, content_type, data, updated_at)
+     VALUES ($1, $2, $3, NOW())
+     ON CONFLICT (user_id) DO UPDATE SET
+       content_type = EXCLUDED.content_type,
+       data = EXCLUDED.data,
+       updated_at = NOW()`,
+    [userId, contentType, Buffer.from(bytes)],
+  );
+  return json({ userId, url: `/api/v6/profilePicture?userId=${userId}` });
+}
+
+async function handleGetProfilePicture(url) {
+  const userId = param(url, "userId");
+  if (!userId || !/^[0-9a-f]{64}$/.test(userId)) return badRequest("Invalid user id");
+  const { rows } = await db.pool.query(
+    "SELECT content_type, data FROM profile_pictures WHERE user_id = $1",
+    [userId],
+  );
+  if (rows.length === 0) return json({ error: "Not found" }, 404);
+  return new Response(rows[0].data, {
+    status: 200,
+    headers: {
+      "Content-Type": rows[0].content_type,
+      "Cache-Control": "public, max-age=3600",
+    },
+  });
+}
+
 export default async (request) => {
   const url = new URL(request.url);
   const { pathname } = url;
@@ -463,6 +520,12 @@ export default async (request) => {
     }
     if (pathname === "/api/v6/trackOfTheWeek" && method === "GET") {
       return handleTrackOfTheWeek(url);
+    }
+    if (pathname === "/api/v6/profilePicture" && method === "POST") {
+      return await handlePostProfilePicture(request);
+    }
+    if (pathname === "/api/v6/profilePicture" && method === "GET") {
+      return await handleGetProfilePicture(url);
     }
     if (pathname === "/api/v6/user" && method === "POST") {
       return new Response(null, { status: 204 });

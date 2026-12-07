@@ -1942,6 +1942,71 @@ window.__polytrackWeeklyTrackPool = Object.freeze([{"id":"f68a709a296a60f6e6f73a
     if (state) status.classList.add(state);
   }
 
+  async function collectProfilePicturesForBackup(entries) {
+    const pictures = [];
+    for (const [key, value] of entries) {
+      if (!userKeyPattern.test(key)) continue;
+      const profile = readJson(value);
+      if (!profile || typeof profile.token !== "string" || !profile.token) continue;
+      try {
+        const userId = await sha256(profile.token);
+        const response = await fetch(`/api/v6/profilePicture?userId=${userId}`);
+        if (!response.ok) continue;
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        if (bytes.length < 1 || bytes.length > profilePictureMaxBytes) continue;
+        let binary = "";
+        for (let i = 0; i < bytes.length; i += 0x8000) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        }
+        pictures.push({
+          profileKey: key,
+          contentType: response.headers.get("Content-Type") || "",
+          data: btoa(binary),
+        });
+      } catch (error) {
+        console.warn("Could not include profile picture in backup:", error);
+      }
+    }
+    return pictures;
+  }
+
+  function readProfilePicturesFromBackup(payload, entries) {
+    if (!payload || !Array.isArray(payload.profilePictures)) return [];
+    const entriesByKey = new Map(entries);
+    const result = [];
+    for (const picture of payload.profilePictures.slice(0, 10)) {
+      if (!picture || typeof picture.profileKey !== "string" ||
+          typeof picture.data !== "string" || !profilePictureTypes.includes(picture.contentType) ||
+          picture.data.length > Math.ceil(profilePictureMaxBytes * 4 / 3) + 4) continue;
+      const profile = readJson(entriesByKey.get(picture.profileKey) || "");
+      if (!profile || typeof profile.token !== "string" || !profile.token) continue;
+      let binary;
+      try {
+        binary = atob(picture.data);
+      } catch {
+        continue;
+      }
+      const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+      if (bytes.length < 1 || bytes.length > profilePictureMaxBytes) continue;
+      result.push({ token: profile.token, bytes, contentType: picture.contentType });
+    }
+    return result;
+  }
+
+  async function restoreProfilePicturesFromBackup(pictures) {
+    for (const picture of pictures) {
+      try {
+        const form = new FormData();
+        form.set("userToken", picture.token);
+        form.set("picture", new Blob([picture.bytes], { type: picture.contentType }), "profile-picture");
+        const response = await fetch("/api/v6/profilePicture", { method: "POST", body: form });
+        if (!response.ok) throw new Error(`Picture restore failed with ${response.status}`);
+      } catch (error) {
+        console.warn("Could not restore profile picture from backup:", error);
+      }
+    }
+  }
+
   function openProfileBackupDialog() {
     if (profileBackupDialog) {
       profileBackupDialog.backdrop.hidden = false;
@@ -1999,13 +2064,15 @@ window.__polytrackWeeklyTrackPool = Object.freeze([{"id":"f68a709a296a60f6e6f73a
     status.id = "polytrack-profile-backup-status";
     status.setAttribute("aria-live", "polite");
 
-    exportButton.addEventListener("click", () => {
+    exportButton.addEventListener("click", async () => {
       try {
         const payload = buildProfileBackupPayload();
         if (payload.entries.length === 0) {
           setProfileBackupStatus(status, "No saved PolyTrack data was found to export.", "error");
           return;
         }
+        const profilePictures = await collectProfilePicturesForBackup(payload.entries);
+        if (profilePictures.length > 0) payload.profilePictures = profilePictures;
         const file = new window.Blob(
           [JSON.stringify(payload, null, 2)],
           { type: "application/json" },
@@ -2018,7 +2085,10 @@ window.__polytrackWeeklyTrackPool = Object.freeze([{"id":"f68a709a296a60f6e6f73a
         link.click();
         link.remove();
         setTimeout(() => window.URL.revokeObjectURL(downloadUrl), 1000);
-        setProfileBackupStatus(status, `Downloaded ${getProfileBackupSummary(payload.entries)}`, "success");
+        const pictureNote = profilePictures.length > 0
+          ? ` Includes ${profilePictures.length} profile picture${profilePictures.length === 1 ? "" : "s"}.`
+          : "";
+        setProfileBackupStatus(status, `Downloaded ${getProfileBackupSummary(payload.entries)}${pictureNote}`, "success");
       } catch {
         setProfileBackupStatus(status, "Could not create the profile backup file.", "error");
       }
@@ -2050,6 +2120,7 @@ window.__polytrackWeeklyTrackPool = Object.freeze([{"id":"f68a709a296a60f6e6f73a
           setProfileBackupStatus(status, "Import cancelled. This browser's data was not changed.");
           return;
         }
+        await restoreProfilePicturesFromBackup(readProfilePicturesFromBackup(payload, entries));
         setProfileBackupStatus(
           status,
           `Restored ${getProfileBackupSummary(entries)} Reloading PolyTrack…`,
@@ -3381,5 +3452,75 @@ window.__polytrackWeeklyTrackPool = Object.freeze([{"id":"f68a709a296a60f6e6f73a
       return super.postMessage(message, transfer);
     }
   };
+
+
+  const profilePictureMaxBytes = 2_000_000;
+  const profilePictureTypes = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+  async function uploadProfilePicture(file, statusButton) {
+    const active = findActiveProfile();
+    if (!active) {
+      toast("Create a profile before uploading a picture.");
+      return;
+    }
+    if (!profilePictureTypes.includes(file.type)) {
+      toast("Use a PNG, JPEG, GIF or WebP picture.");
+      return;
+    }
+    if (file.size > profilePictureMaxBytes) {
+      toast("Picture must be 2 MB or smaller.");
+      return;
+    }
+    const form = new FormData();
+    form.set("userToken", active.profile.token);
+    form.set("picture", file, file.name);
+    statusButton.disabled = true;
+    try {
+      const response = await fetch("/api/v6/profilePicture", { method: "POST", body: form });
+      if (!response.ok) throw new Error(`Picture upload failed with ${response.status}`);
+      toast("Picture uploaded.");
+      statusButton.classList.add("selected");
+    } catch (error) {
+      console.warn("Profile picture upload failed:", error);
+      toast("Picture upload failed. Try again.");
+    } finally {
+      statusButton.disabled = false;
+    }
+  }
+
+  function attachProfilePictureUpload(picker) {
+    const wrapper = picker.querySelector(".button-wrapper");
+    if (!wrapper || wrapper.querySelector(".profile-picture-upload")) return;
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = profilePictureTypes.join(",");
+    input.hidden = true;
+    const button = document.createElement("button");
+    button.className = "button profile-picture-upload";
+    button.innerHTML = '<img class="button-icon" src="images/import.svg"> ';
+    button.append(document.createTextNode("Upload picture"));
+    button.addEventListener("click", () => input.click());
+    input.addEventListener("change", () => {
+      const file = input.files && input.files[0];
+      input.value = "";
+      if (file) uploadProfilePicture(file, button);
+    });
+    wrapper.prepend(button);
+    wrapper.appendChild(input);
+  }
+
+  function installProfilePictureUpload() {
+    const scan = (node) => {
+      if (!(node instanceof Element)) return;
+      if (node.classList.contains("country-selection-ui")) attachProfilePictureUpload(node);
+      node.querySelectorAll?.(".country-selection-ui").forEach(attachProfilePictureUpload);
+    };
+    scan(document.body);
+    new MutationObserver((records) => {
+      for (const record of records) for (const node of record.addedNodes) scan(node);
+    }).observe(document.body, { childList: true, subtree: true });
+  }
+  if (document.body) installProfilePictureUpload();
+  else document.addEventListener("DOMContentLoaded", installProfilePictureUpload, { once: true });
 
 })();
